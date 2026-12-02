@@ -10,7 +10,7 @@ import { generateAndDownloadLaudo } from './utils/pdfGenerator';
 
 function App() {
   const [equipments, setEquipments] = useState<GymEquipment[]>([]);
-  const [activeTab, setActiveTab] = useState<'form' | 'preview'>('form');
+  const [activeTab, setActiveTab] = useState<'form' | 'preview' | 'teardown3d'>('form');
   const [reportType, setReportType] = useState<ReportType>('NR12_CONFORMITY');
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -166,13 +166,19 @@ function App() {
             className={activeTab === 'form' ? 'active' : ''}
             onClick={() => setActiveTab('form')}
           >
-            📋 Formulário de Inspeção ({equipments.length})
+            Formulário de Inspeção ({equipments.length})
           </button>
           <button
             className={activeTab === 'preview' ? 'active' : ''}
             onClick={() => setActiveTab('preview')}
           >
-            👁️ Visualizar Laudo & Evidências
+            Visualizar Laudo & Evidências
+          </button>
+          <button
+            className={activeTab === 'teardown3d' ? 'active' : ''}
+            onClick={() => setActiveTab('teardown3d')}
+          >
+            Simulador 3D Explodido (NBR 13752)
           </button>
         </div>
 
@@ -287,12 +293,40 @@ function App() {
 
               <div className="preview-actions">
                 <button onClick={() => setActiveTab('form')} className="secondary">
-                  ⬅️ Voltar ao Formulário
+                  Voltar ao Formulário
+                </button>
+                <button onClick={() => setActiveTab('teardown3d')} className="secondary">
+                  Abrir Vista Explodida 3D
                 </button>
                 <button onClick={handleGeneratePdf} className="primary" disabled={equipments.length === 0 || isGenerating}>
-                  {isGenerating ? '⏳ Gerando...' : '📄 Baixar Laudo Completo em PDF'}
+                  {isGenerating ? 'Gerando...' : 'Baixar Laudo Completo em PDF'}
                 </button>
               </div>
+            </div>
+          </section>
+        )}
+
+        {/* 3D Exploded-View Forensic Teardown Simulator Tab */}
+        {activeTab === 'teardown3d' && (
+          <section className="preview-section">
+            <div className="preview-header">
+              <h2>Simulador Pericial 3D em Vista Explodida (Polia, Rolamento 6204-2RS e Cabo 6x19)</h2>
+              <a
+                href="/simulators/forensic-teardown.html?mode=mechanical"
+                target="_blank"
+                rel="noreferrer"
+                className="primary"
+                style={{ textDecoration: 'none', padding: '8px 16px', borderRadius: '8px' }}
+              >
+                Abrir Simulador em Tela Cheia
+              </a>
+            </div>
+            <div style={{ width: '100%', height: '680px', borderRadius: '12px', overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)' }}>
+              <iframe
+                src="/simulators/forensic-teardown.html?mode=mechanical"
+                title="Simulador Pericial 3D em Vista Explodida - NBR 13752"
+                style={{ width: '100%', height: '100%', border: '0' }}
+              />
             </div>
           </section>
         )}

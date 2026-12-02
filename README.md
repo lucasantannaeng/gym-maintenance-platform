@@ -34,6 +34,10 @@
   - Photographic evidence cards with severity borders.
   - CONFEA / CREA ART technical responsibility block with ICP-Brasil digital signature line.
   - Dynamic QR Code with canonical SHA-256 hash string for public authenticity verification.
+* 🧩 **Interactive 3D Forensic Teardown Simulator (`public/simulators/forensic-teardown.html`)**:
+  - Offline Three.js exploded-view simulator for pulley, sealed bearing, and wire-rope fatigue inspection alongside NR-12 / ART reference guides (`01-Normas-Regulamentadoras/`, `07-ART-Responsabilidade-Tecnica/`).
+* 📡 **PNCP Public Tender Radar (`pncp_radar.py`, `test_pncp_radar.py`)**:
+  - Automated procurement monitoring script with unit test coverage (`pytest`).
 
 ---
 
