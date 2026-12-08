@@ -15,6 +15,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
@@ -90,12 +91,13 @@ def fetch_pncp_opportunities(
     days: int = 7,
     uf: str = "RJ",
     max_pages: int = 3,
-    timeout: int = 25,
+    timeout: int = 60,
     retries: int = 2,
     opener: Callable[..., Any] = urllib.request.urlopen,
     sleep_fn: Callable[[float], None] = time.sleep,
-    max_total_seconds: Optional[float] = 150.0,
+    max_total_seconds: Optional[float] = 200.0,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    workers: int = 1,
 ) -> Tuple[List[Dict[str, Any]], List[str], int]:
     today = datetime.date.today()
     start_date = (today - datetime.timedelta(days=days)).strftime("%Y%m%d")
@@ -107,81 +109,107 @@ def fetch_pncp_opportunities(
     scanned_total = 0
     ctx = ssl._create_unverified_context()
     deadline = (monotonic_fn() + max_total_seconds) if max_total_seconds is not None else None
+    uf_param = f"&uf={uf}" if uf else ""
+
+    def _fetch_modality_page(
+        modality: int, page: int
+    ) -> Tuple[int, Optional[Dict[str, Any]], Optional[str]]:
+        url = (
+            f"https://pncp.gov.br/api/consulta/v1/contratacoes/publicacao?"
+            f"dataInicial={start_date}&dataFinal={end_date}&codigoModalidadeContratacao={modality}"
+            f"{uf_param}&pagina={page}&tamanhoPagina=50"
+        )
+        try:
+            data = _fetch_page_json(
+                url,
+                timeout=timeout,
+                ctx=ctx,
+                retries=retries,
+                opener=opener,
+                sleep_fn=sleep_fn,
+                deadline=deadline,
+                monotonic_fn=monotonic_fn,
+            )
+            return modality, data, None
+        except Exception as exc:
+            return modality, None, f"mod={modality} p={page}: {exc}"
 
     active_modalities = [8, 6]
     budget_exhausted = False
     for page in range(1, max_pages + 1):
         if not active_modalities or budget_exhausted:
             break
-        for modality in list(active_modalities):
+
+        if workers > 1 and len(active_modalities) > 1:
             if deadline is not None and (deadline - monotonic_fn()) <= 1.0:
                 errors.append(
-                    f"mod={modality} p={page}: limite global de {int(max_total_seconds)}s atingido"
+                    f"mod={active_modalities[0]} p={page}: limite global de {int(max_total_seconds)}s atingido"
                 )
-                budget_exhausted = True
                 break
-            uf_param = f"&uf={uf}" if uf else ""
-            url = (
-                f"https://pncp.gov.br/api/consulta/v1/contratacoes/publicacao?"
-                f"dataInicial={start_date}&dataFinal={end_date}&codigoModalidadeContratacao={modality}"
-                f"{uf_param}&pagina={page}&tamanhoPagina=50"
-            )
-            try:
-                data = _fetch_page_json(
-                    url,
-                    timeout=timeout,
-                    ctx=ctx,
-                    retries=retries,
-                    opener=opener,
-                    sleep_fn=sleep_fn,
-                    deadline=deadline,
-                    monotonic_fn=monotonic_fn,
+            with ThreadPoolExecutor(max_workers=min(workers, len(active_modalities))) as pool:
+                page_outcomes = list(
+                    pool.map(lambda mod: _fetch_modality_page(mod, page), list(active_modalities))
                 )
-                if data is None:
-                    active_modalities.remove(modality)
-                    continue
-                items = data.get("data") or []
-                scanned_total += len(items)
-                if not items:
-                    active_modalities.remove(modality)
-                    continue
-                for item in items:
-                    numero_controle = item.get("numeroControlePNCP")
-                    if not numero_controle or numero_controle in seen_ids:
-                        continue
-                    objeto_norm = normalize_text(item.get("objetoCompra") or "")
-                    matched_kw = [kw for kw in KEYWORDS if kw in objeto_norm]
-                    if not matched_kw:
-                        continue
-
-                    orgao = (item.get("orgaoEntidade") or {}).get("razaoSocial") or "Órgão Público"
-                    item_uf = (item.get("unidadeOrgao") or {}).get("ufSigla") or uf or "BR"
-                    municipio = (item.get("unidadeOrgao") or {}).get("municipioNome") or ""
-                    valor_estimado = item.get("valorTotalEstimado")
-                    valor_str = f"R$ {valor_estimado:,.2f}" if valor_estimado else "Sob consulta / Dispensa"
-                    data_fim = item.get("dataEncerramentoProposta") or item.get("dataPublicacaoPncp") or ""
-                    link_pncp = f"https://pncp.gov.br/app/editais/{numero_controle.replace('/', '%2F')}"
-
-                    seen_ids.add(numero_controle)
-                    results.append({
-                        "id": numero_controle,
-                        "orgao": orgao,
-                        "objeto": (item.get("objetoCompra") or "").strip(),
-                        "localidade": f"{municipio}/{item_uf}" if municipio else item_uf,
-                        "valor": valor_str,
-                        "prazo": data_fim[:10] if data_fim else "Aberto",
-                        "link": link_pncp,
-                        "keywords": matched_kw,
-                    })
-                total_pages = int(data.get("totalPaginas") or 1)
-                if page >= total_pages:
-                    active_modalities.remove(modality)
-            except Exception as exc:
-                errors.append(f"mod={modality} p={page}: {exc}")
-                active_modalities.remove(modality)
+        else:
+            page_outcomes = []
+            for modality in list(active_modalities):
                 if deadline is not None and (deadline - monotonic_fn()) <= 1.0:
+                    errors.append(
+                        f"mod={modality} p={page}: limite global de {int(max_total_seconds)}s atingido"
+                    )
                     budget_exhausted = True
                     break
+                page_outcomes.append(_fetch_modality_page(modality, page))
+
+        for modality, data, err_msg in page_outcomes:
+            if err_msg is not None:
+                errors.append(err_msg)
+                if modality in active_modalities:
+                    active_modalities.remove(modality)
+                if deadline is not None and (deadline - monotonic_fn()) <= 1.0:
+                    budget_exhausted = True
+                continue
+            if data is None:
+                if modality in active_modalities:
+                    active_modalities.remove(modality)
+                continue
+            items = data.get("data") or []
+            scanned_total += len(items)
+            if not items:
+                if modality in active_modalities:
+                    active_modalities.remove(modality)
+                continue
+            for item in items:
+                numero_controle = item.get("numeroControlePNCP")
+                if not numero_controle or numero_controle in seen_ids:
+                    continue
+                objeto_norm = normalize_text(item.get("objetoCompra") or "")
+                matched_kw = [kw for kw in KEYWORDS if kw in objeto_norm]
+                if not matched_kw:
+                    continue
+
+                orgao = (item.get("orgaoEntidade") or {}).get("razaoSocial") or "Órgão Público"
+                item_uf = (item.get("unidadeOrgao") or {}).get("ufSigla") or uf or "BR"
+                municipio = (item.get("unidadeOrgao") or {}).get("municipioNome") or ""
+                valor_estimado = item.get("valorTotalEstimado")
+                valor_str = f"R$ {valor_estimado:,.2f}" if valor_estimado else "Sob consulta / Dispensa"
+                data_fim = item.get("dataEncerramentoProposta") or item.get("dataPublicacaoPncp") or ""
+                link_pncp = f"https://pncp.gov.br/app/editais/{numero_controle.replace('/', '%2F')}"
+
+                seen_ids.add(numero_controle)
+                results.append({
+                    "id": numero_controle,
+                    "orgao": orgao,
+                    "objeto": (item.get("objetoCompra") or "").strip(),
+                    "localidade": f"{municipio}/{item_uf}" if municipio else item_uf,
+                    "valor": valor_str,
+                    "prazo": data_fim[:10] if data_fim else "Aberto",
+                    "link": link_pncp,
+                    "keywords": matched_kw,
+                })
+            total_pages = int(data.get("totalPaginas") or 1)
+            if page >= total_pages and modality in active_modalities:
+                active_modalities.remove(modality)
 
     return results, errors, scanned_total
 
@@ -191,9 +219,10 @@ def main() -> int:
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--uf", type=str, default="RJ")
     parser.add_argument("--max-pages", type=int, default=3)
-    parser.add_argument("--timeout", type=int, default=25)
+    parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--retries", type=int, default=2)
-    parser.add_argument("--budget", type=float, default=150.0)
+    parser.add_argument("--budget", type=float, default=200.0)
+    parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args()
 
     opportunities, errors, scanned_total = fetch_pncp_opportunities(
@@ -203,12 +232,14 @@ def main() -> int:
         timeout=args.timeout,
         retries=args.retries,
         max_total_seconds=args.budget,
+        workers=args.workers,
     )
 
     if scanned_total == 0 and errors:
+        err_summary = " | ".join(errors)[:220]
         print(
             f"⚠️ *Radar de Licitações PNCP ({args.uf}) — API Indisponível/Timeout*\n\n"
-            f"• *Erro:* `{errors[0][:220]}`\n"
+            f"• *Erro:* `{err_summary}`\n"
             "• *Ação:* Nenhuma varredura pôde ser concluída neste ciclo (sem falsos positivos)."
         )
         return 1

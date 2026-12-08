@@ -208,6 +208,65 @@ class TestPncpRadarRetry(unittest.TestCase):
         self.assertEqual(rc_partial, 0)
         self.assertIn("Avisos parciais", buf_partial.getvalue())
 
+    def test_parallel_workers_collects_both_modalities_and_isolates_single_failure(self):
+        import threading
+
+        seen_timeouts = []
+        lock = threading.Lock()
+
+        def fake_opener(req, timeout=None, context=None):
+            with lock:
+                seen_timeouts.append(timeout)
+            if "codigoModalidadeContratacao=8" in req.full_url:
+                raise TimeoutError("The read operation timed out")
+            payload = {
+                "totalPaginas": 1,
+                "data": [
+                    {
+                        "numeroControlePNCP": "00394502000144-1-000099/2026",
+                        "objetoCompra": "Manutenção de chiller e PMOC",
+                        "orgaoEntidade": {"razaoSocial": "Órgão Paralelo"},
+                        "unidadeOrgao": {"ufSigla": "RJ", "municipioNome": "Niterói"},
+                        "valorTotalEstimado": 42000.0,
+                        "dataEncerramentoProposta": "2026-12-12T10:00:00",
+                    }
+                ],
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+        results, errors, scanned = pncp_radar.fetch_pncp_opportunities(
+            days=7,
+            uf="RJ",
+            max_pages=2,
+            timeout=60,
+            retries=1,
+            opener=fake_opener,
+            sleep_fn=lambda _: None,
+            max_total_seconds=200.0,
+            workers=2,
+        )
+        self.assertEqual(scanned, 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["id"], "00394502000144-1-000099/2026")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("mod=8 p=1", errors[0])
+        self.assertTrue(all(t == 60.0 for t in seen_timeouts))
+
+    def test_main_defaults_pass_60s_timeout_and_2_workers(self):
+        buf = io.StringIO()
+        with patch.object(sys, "argv", ["pncp_radar.py", "--uf", "RJ"]), patch.object(
+            pncp_radar,
+            "fetch_pncp_opportunities",
+            return_value=([], ["mod=8 p=1: err", "mod=6 p=1: err"], 0),
+        ) as mock_fetch, patch("sys.stdout", buf):
+            rc = pncp_radar.main()
+        self.assertEqual(rc, 1)
+        kwargs = mock_fetch.call_args.kwargs
+        self.assertEqual(kwargs["timeout"], 60)
+        self.assertEqual(kwargs["workers"], 2)
+        self.assertEqual(kwargs["max_total_seconds"], 200.0)
+        self.assertIn("mod=8 p=1: err | mod=6 p=1: err", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
