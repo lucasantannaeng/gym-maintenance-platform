@@ -18,6 +18,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 if sys.platform == "win32":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -28,6 +33,40 @@ KEYWORDS = [
     "pericia", "manutencao mecanica", "engenharia mecanica",
     "spda", "fotovoltaica", "energia solar", "chiller", "elevador",
 ]
+
+EXCLUDE_KEYWORDS = [
+    "junta medica", "pericia medica", "laudo medico", "exame medico",
+    "odontolog", "veterinar", "psicolog", "fisioterap", "enfermag",
+    "laboratorial", "medicamento", "pcmso", "exame admissional",
+    "saude ocupacional", "medico do trabalho", "clinica medica",
+    "radiolog", "tomograf", "ultrasson", "anatomopatolog", "biopsia",
+]
+
+
+AMBIGUOUS_KEYWORDS = {"laudo", "pericia"}
+
+
+def is_engineering_opportunity(objeto_norm: str) -> List[str]:
+    """Retorna keywords casadas, preservando engenharia/HVAC nuclear mesmo em clinicas/hospitais."""
+    matched = [kw for kw in KEYWORDS if kw in objeto_norm]
+    if not matched:
+        return []
+    if any(ex in objeto_norm for ex in EXCLUDE_KEYWORDS):
+        if not any(kw not in AMBIGUOUS_KEYWORDS for kw in matched):
+            return []
+    return matched
+
+
+def is_deadline_expired(data_encerramento: str, today: Optional[datetime.date] = None) -> bool:
+    """Retorna True se dataEncerramentoProposta (YYYY-MM-DD...) for anterior a hoje."""
+    if not data_encerramento:
+        return False
+    ref = today or datetime.date.today()
+    try:
+        dt = datetime.date.fromisoformat(data_encerramento[:10])
+        return dt < ref
+    except ValueError:
+        return False
 
 
 def normalize_text(text: str) -> str:
@@ -98,16 +137,18 @@ def fetch_pncp_opportunities(
     max_total_seconds: Optional[float] = 200.0,
     monotonic_fn: Callable[[], float] = time.monotonic,
     workers: int = 1,
+    today: Optional[datetime.date] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], int]:
-    today = datetime.date.today()
-    start_date = (today - datetime.timedelta(days=days)).strftime("%Y%m%d")
-    end_date = today.strftime("%Y%m%d")
+    ref_today = today or datetime.date.today()
+    start_date = (ref_today - datetime.timedelta(days=days)).strftime("%Y%m%d")
+    end_date = ref_today.strftime("%Y%m%d")
 
     results: List[Dict[str, Any]] = []
     errors: List[str] = []
     seen_ids = set()
     scanned_total = 0
-    ctx = ssl._create_unverified_context()
+    cafile = certifi.where() if certifi is not None else None
+    ctx = ssl.create_default_context(cafile=cafile)
     deadline = (monotonic_fn() + max_total_seconds) if max_total_seconds is not None else None
     uf_param = f"&uf={uf}" if uf else ""
 
@@ -184,8 +225,11 @@ def fetch_pncp_opportunities(
                 if not numero_controle or numero_controle in seen_ids:
                     continue
                 objeto_norm = normalize_text(item.get("objetoCompra") or "")
-                matched_kw = [kw for kw in KEYWORDS if kw in objeto_norm]
+                matched_kw = is_engineering_opportunity(objeto_norm)
                 if not matched_kw:
+                    continue
+                raw_encerramento = item.get("dataEncerramentoProposta") or ""
+                if is_deadline_expired(raw_encerramento, ref_today):
                     continue
 
                 orgao = (item.get("orgaoEntidade") or {}).get("razaoSocial") or "Órgão Público"

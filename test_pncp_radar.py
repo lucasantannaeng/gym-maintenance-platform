@@ -1,5 +1,7 @@
+import datetime
 import io
 import json
+import ssl
 import sys
 import unittest
 from unittest.mock import patch
@@ -27,7 +29,7 @@ class TestPncpRadarRetry(unittest.TestCase):
                     "orgaoEntidade": {"razaoSocial": "Órgão Teste"},
                     "unidadeOrgao": {"ufSigla": "RJ", "municipioNome": "Rio de Janeiro"},
                     "valorTotalEstimado": 15000.0,
-                    "dataEncerramentoProposta": "2026-12-10T10:00:00",
+                    "dataEncerramentoProposta": "2099-12-10T10:00:00",
                 }
             ],
         }
@@ -91,7 +93,7 @@ class TestPncpRadarRetry(unittest.TestCase):
                         "orgaoEntidade": {"razaoSocial": "Órgão Teste"},
                         "unidadeOrgao": {"ufSigla": "RJ", "municipioNome": "Rio de Janeiro"},
                         "valorTotalEstimado": 10000.0,
-                        "dataEncerramentoProposta": "2026-12-10T10:00:00",
+                        "dataEncerramentoProposta": "2099-12-10T10:00:00",
                     }
                 ],
             }
@@ -228,7 +230,7 @@ class TestPncpRadarRetry(unittest.TestCase):
                         "orgaoEntidade": {"razaoSocial": "Órgão Paralelo"},
                         "unidadeOrgao": {"ufSigla": "RJ", "municipioNome": "Niterói"},
                         "valorTotalEstimado": 42000.0,
-                        "dataEncerramentoProposta": "2026-12-12T10:00:00",
+                        "dataEncerramentoProposta": "2099-12-12T10:00:00",
                     }
                 ],
             }
@@ -266,6 +268,99 @@ class TestPncpRadarRetry(unittest.TestCase):
         self.assertEqual(kwargs["workers"], 2)
         self.assertEqual(kwargs["max_total_seconds"], 200.0)
         self.assertIn("mod=8 p=1: err | mod=6 p=1: err", buf.getvalue())
+
+    def test_excludes_medical_false_positives_and_expired_deadlines(self):
+        self.assertEqual(
+            pncp_radar.is_engineering_opportunity(
+                pncp_radar.normalize_text("CONTRATAÇÃO DE JUNTA MÉDICA PARA LAUDO E PERÍCIA")
+            ),
+            [],
+        )
+        self.assertIn(
+            "climatizacao",
+            pncp_radar.is_engineering_opportunity(
+                pncp_radar.normalize_text("Manutenção de Climatização e PMOC")
+            ),
+        )
+        self.assertTrue(pncp_radar.is_deadline_expired("2026-12-15", datetime.date(2026, 12, 22)))
+        self.assertFalse(pncp_radar.is_deadline_expired("2026-12-30", datetime.date(2026, 12, 22)))
+
+    def test_tls_verification_is_enabled_in_fetch_pncp_opportunities(self):
+        seen_contexts = []
+
+        def fake_opener(req, timeout=None, context=None):
+            seen_contexts.append(context)
+            return _FakeResp(json.dumps({"totalPaginas": 1, "data": []}).encode("utf-8"))
+
+        pncp_radar.fetch_pncp_opportunities(
+            days=7,
+            uf="RJ",
+            max_pages=1,
+            timeout=5,
+            retries=1,
+            opener=fake_opener,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(seen_contexts)
+        for ctx in seen_contexts:
+            self.assertIsInstance(ctx, ssl.SSLContext)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+
+    def test_clinic_hvac_pmoc_tender_not_falsely_excluded(self):
+        matched = pncp_radar.is_engineering_opportunity(
+            pncp_radar.normalize_text("Manutenção de chiller e PMOC para Clínica Médica Municipal")
+        )
+        self.assertIn("chiller", matched)
+        self.assertIn("pmoc", matched)
+
+        pure_medical = pncp_radar.is_engineering_opportunity(
+            pncp_radar.normalize_text("Contratação de clínica médica para exame admissional e laudo médico")
+        )
+        self.assertEqual(pure_medical, [])
+
+    def test_today_injection_is_deterministic(self):
+        requested_urls = []
+
+        def fake_opener(req, timeout=None, context=None):
+            requested_urls.append(req.full_url)
+            if "codigoModalidadeContratacao=8" in req.full_url:
+                payload = {
+                    "totalPaginas": 1,
+                    "data": [
+                        {
+                            "numeroControlePNCP": "00394502000144-1-000010/2026",
+                            "objetoCompra": "Manutenção de chiller e PMOC",
+                            "dataEncerramentoProposta": "2026-05-09T10:00:00",
+                        },
+                        {
+                            "numeroControlePNCP": "00394502000144-1-000011/2026",
+                            "objetoCompra": "Manutenção de chiller e PMOC",
+                            "dataEncerramentoProposta": "2026-05-15T10:00:00",
+                        },
+                    ],
+                }
+            else:
+                payload = {"totalPaginas": 1, "data": []}
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+        results, errors, scanned = pncp_radar.fetch_pncp_opportunities(
+            days=7,
+            uf="RJ",
+            max_pages=1,
+            timeout=5,
+            retries=1,
+            opener=fake_opener,
+            sleep_fn=lambda _: None,
+            today=datetime.date(2026, 5, 10),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(scanned, 2)
+        self.assertTrue(requested_urls)
+        for url in requested_urls:
+            self.assertIn("dataInicial=20260503", url)
+            self.assertIn("dataFinal=20260510", url)
+        self.assertEqual([r["id"] for r in results], ["00394502000144-1-000011/2026"])
 
 
 if __name__ == "__main__":
